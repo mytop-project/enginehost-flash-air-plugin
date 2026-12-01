@@ -4,7 +4,7 @@ use crate::{
     tag_code::TagCode,
     types::*,
 };
-use bitstream_io::BitWrite;
+use bitter::{BigEndianWriter, BitWriter as TBitWriter};
 use std::cmp::max;
 use std::io::{self, Write};
 
@@ -164,7 +164,7 @@ pub trait SwfWriteExt {
 }
 
 pub(crate) struct BitWriter<W: Write> {
-    bits: bitstream_io::BitWriter<W, bitstream_io::BigEndian>,
+    bits: BigEndianWriter<W>,
 }
 
 impl<W: Write> BitWriter<W> {
@@ -177,64 +177,53 @@ impl<W: Write> BitWriter<W> {
     /// a *c*ompile-*t*ime constant. This should be more efficient.
     #[inline]
     pub(crate) fn write_ubits_ct<const NUM_BITS: u32>(&mut self, n: u32) -> io::Result<()> {
-        if NUM_BITS > 0 {
-            self.bits.write::<NUM_BITS, u32>(n)
-        } else {
-            Ok(())
-        }
+        const { assert!(NUM_BITS <= u32::BITS) };
+        self.bits.write_bits(NUM_BITS, n.into())
     }
 
     /// If `num_bits` is a compile-time constant, consider `write_ubits_ct` instead.
     #[inline]
     pub(crate) fn write_ubits(&mut self, num_bits: u32, n: u32) -> io::Result<()> {
-        if num_bits > 0 {
-            self.bits.write_var(num_bits, n)
-        } else {
-            Ok(())
-        }
+        debug_assert!(num_bits <= u32::BITS);
+        self.bits.write_bits(num_bits, n.into())
     }
 
     #[inline]
     pub(crate) fn write_sbits(&mut self, num_bits: u32, n: i32) -> io::Result<()> {
-        if num_bits > 0 {
-            self.bits.write_signed_var(num_bits, n)
-        } else {
-            Ok(())
-        }
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, n.into())
     }
 
     #[inline]
     pub(crate) fn write_sbits_fixed8(&mut self, num_bits: u32, n: Fixed8) -> io::Result<()> {
-        self.write_sbits(num_bits, n.get().into())
+        debug_assert!(num_bits <= u16::BITS);
+        self.bits.write_signed_bits(num_bits, n.get().into())
     }
 
     #[inline]
     pub(crate) fn write_sbits_twips(&mut self, num_bits: u32, twips: Twips) -> io::Result<()> {
-        self.write_sbits(num_bits, twips.get())
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, twips.get().into())
     }
 
     #[inline]
     pub(crate) fn write_fbits(&mut self, num_bits: u32, n: Fixed16) -> io::Result<()> {
-        self.write_sbits(num_bits, n.get())
+        debug_assert!(num_bits <= i32::BITS);
+        self.bits.write_signed_bits(num_bits, n.get().into())
     }
 
     #[inline]
-    pub(crate) fn flush(&mut self) -> io::Result<()> {
-        self.bits.byte_align()
-    }
-
-    #[inline]
-    pub(crate) fn writer(&mut self) -> &mut W {
-        let _ = self.bits.flush();
-        self.bits.writer().unwrap()
+    pub(crate) fn writer(&mut self) -> io::Result<&mut W> {
+        // This aligns the writer to a byte boundary.
+        TBitWriter::flush(&mut self.bits)?;
+        Ok(self.bits.get_mut())
     }
 }
 
 impl<W: Write> Drop for BitWriter<W> {
     #[inline]
     fn drop(&mut self) {
-        let _ = self.flush();
-        let _ = self.bits.flush();
+        let _ = TBitWriter::flush(&mut self.bits);
     }
 }
 
@@ -258,7 +247,7 @@ impl<W: Write> Writer<W> {
     #[inline]
     pub(crate) fn bits(&mut self) -> BitWriter<&mut W> {
         BitWriter {
-            bits: bitstream_io::BitWriter::new(&mut self.output),
+            bits: BigEndianWriter::new(&mut self.output),
         }
     }
 
@@ -522,30 +511,10 @@ impl<W: Write> Writer<W> {
                 {
                     let mut writer = Writer::new(&mut buf, self.version);
                     writer.write_u16(button_sounds.id)?;
-                    if let Some(ref sound) = button_sounds.over_to_up_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.up_to_over_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.over_to_down_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
-                    if let Some(ref sound) = button_sounds.down_to_over_sound {
-                        writer.write_u16(sound.0)?;
-                        writer.write_sound_info(&sound.1)?;
-                    } else {
-                        writer.write_u16(0)?
-                    };
+                    writer.write_button_sound(button_sounds.over_to_up_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.up_to_over_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.over_to_down_sound.as_ref())?;
+                    writer.write_button_sound(button_sounds.down_to_over_sound.as_ref())?;
                 }
                 self.write_tag_header(TagCode::DefineButtonSound, buf.len() as u32)?;
                 self.output.write_all(&buf)?;
@@ -649,14 +618,9 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::EnableTelemetry { password_hash } => {
-                if !password_hash.is_empty() {
-                    self.write_tag_header(TagCode::EnableTelemetry, 34)?;
-                    self.write_u16(0)?;
-                    self.output.write_all(&password_hash[0..32])?;
-                } else {
-                    self.write_tag_header(TagCode::EnableTelemetry, 2)?;
-                    self.write_u16(0)?;
-                }
+                self.write_tag_header(TagCode::EnableTelemetry, password_hash.len() as u32 + 2)?;
+                self.write_u16(0)?;
+                self.output.write_all(password_hash)?;
             }
 
             Tag::End => self.write_tag_header(TagCode::End, 0)?,
@@ -814,8 +778,6 @@ impl<W: Write> Writer<W> {
             }
 
             Tag::FrameLabel(FrameLabel { label, is_anchor }) => {
-                // TODO: Assert proper version
-                let is_anchor = is_anchor && self.version >= 6;
                 let length = label.len() as u32 + if is_anchor { 2 } else { 1 };
                 self.write_tag_header(TagCode::FrameLabel, length)?;
                 self.write_string(label)?;
@@ -1337,6 +1299,24 @@ impl<W: Write> Writer<W> {
         })?;
         bits.write_bit(sound_format.is_16_bit)?;
         bits.write_bit(sound_format.is_stereo)?;
+        Ok(())
+    }
+
+    fn write_button_sound(&mut self, sound: Option<&ButtonSound>) -> Result<()> {
+        match sound {
+            // A sound ID of 0 can't be encoded with sound info, it would be
+            // read back as no sound followed by the info as the next sound ID.
+            Some((0, _)) => {
+                return Err(Error::invalid_data(
+                    "Button sound with ID 0 can't be encoded",
+                ));
+            }
+            Some((id, sound_info)) => {
+                self.write_u16(*id)?;
+                self.write_sound_info(sound_info)?;
+            }
+            None => self.write_u16(0)?,
+        }
         Ok(())
     }
 
@@ -1940,6 +1920,52 @@ mod tests {
                 "Error reading tag.\nTag:\n{tag:?}\n\nWrote:\n{written_tag_bytes:?}\n\nExpected:\n{expected_tag_bytes:?}",
             );
         }
+    }
+
+    /// Style counts of 0xff are followed by an extended count in all shape versions.
+    #[test]
+    fn shape_extended_style_counts() {
+        for version in 1..=4 {
+            let tag = Tag::DefineShape(Box::new(Shape {
+                version,
+                id: 1,
+                shape_bounds: Default::default(),
+                edge_bounds: Default::default(),
+                // Not written below DefineShape4, read as this.
+                flags: ShapeFlag::HAS_NON_SCALING_STROKES,
+                styles: ShapeStyles {
+                    fill_styles: vec![FillStyle::Color(Color::BLACK); 300],
+                    line_styles: vec![LineStyle::new(); 300],
+                },
+                shape: vec![],
+            }));
+            let mut buf = Vec::new();
+            Writer::new(&mut buf, 10).write_tag(&tag).unwrap();
+            let read_tag = crate::read::Reader::new(&buf, 10).read_tag().unwrap();
+            assert_eq!(read_tag, tag, "DefineShape version {version}");
+        }
+    }
+
+    #[test]
+    fn write_button_sound_zero_id() {
+        let tag = Tag::DefineButtonSound(Box::new(ButtonSounds {
+            id: 3,
+            over_to_up_sound: Some((
+                0,
+                SoundInfo {
+                    event: SoundEvent::Event,
+                    in_sample: None,
+                    out_sample: None,
+                    num_loops: 1,
+                    envelope: None,
+                },
+            )),
+            up_to_over_sound: None,
+            over_to_down_sound: None,
+            down_to_over_sound: None,
+        }));
+        let mut buf = Vec::new();
+        Writer::new(&mut buf, 2).write_tag(&tag).unwrap_err();
     }
 
     #[test]
